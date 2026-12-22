@@ -409,6 +409,8 @@ impl<F: Fn(Event)> Pusher<F> {
         let authorization = format!("Basic {}", base64::prelude::BASE64_STANDARD.encode(credentials));
         self.requests += 1;
         self.inflight = Some(self.requests);
+        // Until it is answered, the server may have either title.
+        self.last_pushed = None;
         self.status("Sending metadata");
         let (request, generation, tx) = (self.requests, self.generation, self.tx.clone());
         std::thread::spawn(move || {
@@ -700,6 +702,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// Skipping ahead and straight back while the title in between is being sent: the
+    /// server ends with the title that plays.
+    #[test]
+    fn m7_back_to_the_sent_title_while_another_is_sent() {
+        use std::io::{BufRead, BufReader, Write};
+        let d = temp_dir("m7");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (seen, songs) = channel();
+        let (answer, answers) = channel::<()>();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let lines: Vec<String> = BufReader::new(&stream).lines().map_while(Result::ok).take_while(|line| !line.is_empty()).collect();
+                let _ = seen.send(lines[0].split(['=', ' ']).rev().nth(1).unwrap().to_string());
+                let _ = answers.recv();
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        });
+        let song = || songs.recv_timeout(Duration::from_secs(15)).expect("a metadata request");
+        let track_file = d.join("track.txt");
+        std::fs::write(&track_file, "A").unwrap();
+        let mut config = Config::load(&d.join("none.conf")).unwrap();
+        config.set("server", "host", "127.0.0.1");
+        config.set("server", "port", &port.to_string());
+        config.set("metadata", "track_file", track_file.to_str().unwrap());
+        let (tx, events) = channel();
+        let pusher = spawn(Box::new(config), move |event| drop(tx.send(event)));
+        pusher.send(Command::SetEnabled(true));
+        assert_eq!(song(), "A");
+        answer.send(()).unwrap();
+        wait(&events, status("Metadata OK"));
+
+        std::fs::write(&track_file, "B").unwrap();
+        assert_eq!(song(), "B");
+        std::fs::write(&track_file, "A").unwrap();
+        wait(&events, track("A"));
+        answer.send(()).unwrap();
+        assert_eq!(song(), "A");
+        answer.send(()).unwrap();
+        wait(&events, status("Metadata OK"));
+        drop(pusher);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn m6_titles_from_a_player() {
         let d = temp_dir("m6");
@@ -921,7 +967,6 @@ mod tests {
         assert!(p.pending && p.pending_force);
         // The answer for A arrives; the queued push follows as a request of its own.
         p.done(first, "A".into(), generation, Outcome::Sent);
-        assert_eq!(p.last_pushed.as_deref(), Some("A"));
         let second = p.inflight.expect("the queued push was sent");
         assert_ne!(second, first);
 
@@ -929,7 +974,7 @@ mod tests {
         // (B, then C, then B again).
         p.set_manual_title("B");
         p.done(second, "B".into(), generation, Outcome::Sent);
-        assert_eq!(p.last_pushed.as_deref(), Some("A"));
+        assert_eq!(p.last_pushed, None);
         // The title it was not about is sent now.
         let mut request = p.inflight.expect("B was sent");
         assert_ne!(request, second);
