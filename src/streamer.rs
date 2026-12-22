@@ -143,7 +143,8 @@ pub fn spawn(sink: &str, on_event: impl Fn(Event) + Send + 'static) -> Handle {
         want_live: false,
         connected: false,
         connected_at: Instant::now(),
-        restart_delay: FIRST_RETRY,
+        on_air: false,
+        flowing_at: Instant::now(),
         retry_at: None,
         child: None,
         run: 0,
@@ -153,14 +154,20 @@ pub fn spawn(sink: &str, on_event: impl Fn(Event) + Send + 'static) -> Handle {
     Handle { tx, thread: Some(std::thread::spawn(move || supervisor.run(rx))) }
 }
 
-const FIRST_RETRY: Duration = Duration::from_secs(2);
-const LAST_RETRY: Duration = Duration::from_secs(30);
+const RETRY: Duration = Duration::from_secs(2);
+/// Streaming stops once nothing has reached the server for this long. Longer than the
+/// 10 s Icecast holds the mount of a source it lost, so a short drop recovers.
+const GIVE_UP: Duration = Duration::from_secs(15);
+/// ffmpeg sends audio without waiting for the server's answer, so a run counts as
+/// connected only after this long: a refused one ends sooner (measured: under 0.5 s
+/// against a local Icecast and a proxying ingest server).
+/// shortcut: once on air, a server that takes longer to refuse is retried without
+/// limit, as each attempt counts as audio getting through; raise this if one does.
+const REFUSED_WITHIN: Duration = Duration::from_secs(1);
 const STALL_PERIOD: Duration = Duration::from_secs(1);
 /// A run that was connected this long had a working encoder, password and mount, so
-/// its end is a lost connection and is retried whatever ffmpeg printed. A refused
-/// password also counts as connected for a moment: ffmpeg sends audio without
-/// waiting for the server's answer (measured: under 0.5 s against a local Icecast
-/// and a proxying ingest server). Raise this if a server takes longer to refuse.
+/// its end is a lost connection and is retried whatever ffmpeg printed. Raise this if
+/// a server takes longer to refuse.
 const STABLE_RUN: Duration = Duration::from_secs(10);
 
 struct Supervisor<F> {
@@ -174,7 +181,10 @@ struct Supervisor<F> {
     connected: bool,
     /// When `connected` last became true.
     connected_at: Instant,
-    restart_delay: Duration,
+    /// A run since the last go-live lasted `STABLE_RUN`: the settings work.
+    on_air: bool,
+    /// When audio last reached the server; the go-live before that.
+    flowing_at: Instant,
     retry_at: Option<Instant>,
     child: Option<Child>,
     /// Number of the current ffmpeg run; output of earlier runs is dropped.
@@ -209,6 +219,9 @@ impl<F: Fn(Event)> Supervisor<F> {
                 // the upload has stalled.
                 if self.want_live && self.child.is_some() && self.progress.stalled(self.clock.elapsed().as_secs_f64()) {
                     (self.on_event)(Event::Rate(0.0));
+                }
+                if self.want_live && self.flowing_at.elapsed() >= GIVE_UP {
+                    self.give_up();
                 }
             }
         }
@@ -245,7 +258,10 @@ impl<F: Fn(Event)> Supervisor<F> {
         }
         self.config = Some(config);
         self.want_live = true;
-        self.restart_delay = FIRST_RETRY;
+        if self.child.is_none() {
+            self.on_air = false;
+            self.flowing_at = Instant::now();
+        }
         (self.on_event)(Event::Diagnostic(String::new()));
         self.start();
     }
@@ -256,6 +272,14 @@ impl<F: Fn(Event)> Supervisor<F> {
         self.set_connected(false);
         self.end_process();
         self.state("Off air", false, false);
+    }
+
+    fn give_up(&mut self) {
+        self.want_live = false;
+        self.retry_at = None;
+        self.set_connected(false);
+        self.end_process();
+        self.state(format!("Streaming stopped: nothing reached the server for {} seconds", GIVE_UP.as_secs()), false, true);
     }
 
     fn start(&mut self) {
@@ -273,7 +297,7 @@ impl<F: Fn(Event)> Supervisor<F> {
                 self.child = Some(child);
                 self.started = Instant::now();
             }
-            Err(error) => self.schedule_retry(&format!("ffmpeg error: could not start: {error}"), false),
+            Err(error) => self.schedule_retry(&format!("ffmpeg error: could not start: {error}")),
         }
     }
 
@@ -284,8 +308,15 @@ impl<F: Fn(Event)> Supervisor<F> {
         let now = self.clock.elapsed().as_secs_f64();
         for event in self.progress.feed(chunk, now) {
             match event {
-                ProgressEvent::Rate(kbps) => (self.on_event)(Event::Rate(kbps)),
-                ProgressEvent::Record if self.want_live && !self.connected => {
+                ProgressEvent::Rate(kbps) => {
+                    // While the upload hangs ffmpeg still reports, with the same size.
+                    if self.connected && kbps > 0.0 {
+                        self.flowing_at = Instant::now();
+                    }
+                    (self.on_event)(Event::Rate(kbps));
+                }
+                ProgressEvent::Record if self.want_live && !self.connected && self.started.elapsed() >= REFUSED_WITHIN => {
+                    self.flowing_at = Instant::now();
                     self.set_connected(true);
                     self.state("LIVE", true, false);
                 }
@@ -297,29 +328,29 @@ impl<F: Fn(Event)> Supervisor<F> {
     fn exited(&mut self) {
         let Some(mut child) = self.child.take() else { return };
         let code = child.wait().ok().and_then(|status| status.code()).unwrap_or(-1);
-        let lost = self.connected && self.connected_at.elapsed() >= STABLE_RUN;
+        self.on_air |= self.connected && self.connected_at.elapsed() >= STABLE_RUN;
         self.set_connected(false);
         if !self.want_live {
             return;
-        }
-        // A long stable run earns a fresh, quick retry schedule.
-        if self.started.elapsed() > LAST_RETRY {
-            self.restart_delay = FIRST_RETRY;
         }
         let reason = match self.progress.last_output.trim() {
             "" => format!("ffmpeg exited (code {code})"),
             output => output.to_string(),
         };
-        self.schedule_retry(&reason, lost);
+        self.schedule_retry(&reason);
     }
 
-    /// `lost`: the run had been connected for `STABLE_RUN`.
-    fn schedule_retry(&mut self, reason: &str, lost: bool) {
+    fn schedule_retry(&mut self, reason: &str) {
         let Some(config) = &self.config else { return };
         if !self.want_live || self.retry_at.is_some() {
             return;
         }
-        let (summary, retry) = if lost { ("connection lost", true) } else { ffmpeg::classify_diagnostic(reason, &self.sink) };
+        let (mut summary, mut retry) = ffmpeg::classify_diagnostic(reason, &self.sink);
+        // The settings worked: a refusal now means the server still holds the mount for
+        // the connection that was lost.
+        if self.on_air && !retry {
+            (summary, retry) = ("connection lost", true);
+        }
         let detail = ffmpeg::scrub_diagnostic(config, reason);
         self.set_connected(false);
         if !retry {
@@ -332,8 +363,7 @@ impl<F: Fn(Event)> Supervisor<F> {
         }
         (self.on_event)(Event::Diagnostic(detail));
         if retry {
-            self.retry_at = Some(Instant::now() + self.restart_delay);
-            self.restart_delay = (self.restart_delay * 2).min(LAST_RETRY);
+            self.retry_at = Some(Instant::now() + RETRY);
         }
     }
 
@@ -370,7 +400,9 @@ fn spawn_ffmpeg(args: &[String], run: u64, tx: Sender<Msg>) -> std::io::Result<C
 pub(crate) mod tests {
     use super::*;
     use crate::pw::tests::{pactl, wait_for};
-
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
 
     pub(crate) const SINK: &str = "radio-dev-stream";
     pub(crate) const PORT: u16 = 18010;
@@ -571,7 +603,6 @@ pub(crate) mod tests {
         const CLOSED: &str = "Streaming stopped: server closed the connection; check password and mount";
         let mut wrong_opus = wrongpw.clone();
         streamer.send(Command::GoLive(Box::new(wrongpw)));
-        wait_event(&events, 15, "disconnected", |e| *e == Event::Connected(false));
         wait_state(&events, 15, CLOSED, false, true, false);
         let Event::Diagnostic(detail) = wait_event(&events, 15, "failure details", |e| matches!(e, Event::Diagnostic(d) if !d.is_empty()))
         else {
@@ -628,6 +659,126 @@ pub(crate) mod tests {
         assert!(ffmpeg_pids().is_empty());
 
         drop(icecast);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A network between the panel and the Icecast on `PORT`. While `down` nothing passes
+    /// and nothing is closed. `cut` ends the panel's connections; the server is not told.
+    struct Network {
+        down: Arc<AtomicBool>,
+        clients: Arc<Mutex<Vec<TcpStream>>>,
+    }
+
+    impl Network {
+        fn start(port: u16) -> Network {
+            let network = Network { down: Arc::default(), clients: Arc::default() };
+            let (down, clients) = (network.down.clone(), network.clients.clone());
+            let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+            std::thread::spawn(move || {
+                for client in listener.incoming().flatten() {
+                    let Ok(server) = TcpStream::connect(("127.0.0.1", PORT)) else { continue };
+                    clients.lock().unwrap().push(client.try_clone().unwrap());
+                    let (up, back) = ((client.try_clone().unwrap(), server.try_clone().unwrap()), (server, client));
+                    let flag = down.clone();
+                    std::thread::spawn(move || {
+                        let (_client, server) = pass(up, &flag);
+                        std::mem::forget(server); // stays open: the server is not told
+                    });
+                    let flag = down.clone();
+                    std::thread::spawn(move || {
+                        let (_server, client) = pass(back, &flag);
+                        let _ = client.shutdown(std::net::Shutdown::Both);
+                    });
+                }
+            });
+            network
+        }
+
+        fn cut(&self) {
+            for client in self.clients.lock().unwrap().drain(..) {
+                let _ = client.shutdown(std::net::Shutdown::Both);
+            }
+        }
+    }
+
+    /// Pass bytes on until either side ends.
+    fn pass((mut from, mut to): (TcpStream, TcpStream), down: &AtomicBool) -> (TcpStream, TcpStream) {
+        use std::io::Write;
+        let mut buffer = [0; 4096];
+        loop {
+            while down.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            match from.read(&mut buffer) {
+                Ok(count) if count > 0 && to.write_all(&buffer[..count]).is_ok() => {}
+                _ => return (from, to),
+            }
+        }
+    }
+
+    /// Network failures while on air: a short drop recovers although the server still
+    /// holds the mount and refuses at first; after `GIVE_UP` without a way through, or
+    /// with an upload that hangs, streaming stops instead of claiming to be live.
+    #[test]
+    fn recovers_from_a_short_drop_and_gives_up_on_a_long_one() {
+        const GAVE_UP: &str = "Streaming stopped: nothing reached the server for 15 seconds";
+        let _live = LIVE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = std::env::temp_dir().join(format!("radio-panel-test-network-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _sink = crate::pw::spawn(SINK, |_| {});
+        wait_for("sink monitor visible to pulse", || pactl(&["list", "short", "sources"]).contains("radio-dev-stream.monitor"));
+        let icecast = start_icecast(&dir, PORT);
+        let network = Network::start(18011);
+        let mut config = Config::load(&dir.join("none.conf")).unwrap();
+        for (key, value) in [("host", "127.0.0.1"), ("port", "18011"), ("mount", "/main.mp3"), ("source_password", PASSWORD)] {
+            config.set("server", key, value);
+        }
+        config.set("audio", "bitrate", "320");
+        let (tx, events) = channel();
+        let streamer = spawn(SINK, move |event| drop(tx.send(event)));
+
+        // A short drop. The refused attempts in between are not announced as live.
+        streamer.send(Command::GoLive(Box::new(config.clone())));
+        wait_state(&events, 15, "LIVE", true, false, true);
+        std::thread::sleep(STABLE_RUN + Duration::from_secs(1));
+        network.cut();
+        wait_state(&events, 5, "Reconnecting... (connection lost)", false, true, true);
+        let mut attempts = 0;
+        loop {
+            match events.recv_timeout(GIVE_UP).expect("back on air") {
+                Event::State { text, .. } if text == "Connecting..." => attempts += 1,
+                Event::State { live: true, .. } => break,
+                Event::State { text, wanted, .. } => assert!(wanted, "{text}"),
+                _ => {}
+            }
+        }
+        assert!(attempts > 1, "the server never refused");
+        let quiet = Instant::now() + Duration::from_secs(5);
+        while let Some(left) = quiet.checked_duration_since(Instant::now()) {
+            if let Ok(event) = events.recv_timeout(left) {
+                assert!(!matches!(event, Event::State { .. } | Event::Connected(_)), "{event:?}");
+            }
+        }
+
+        // The upload hangs. The buffers of a loopback connection hold over 1.5 MB, which
+        // ffmpeg fills first; hence the long wait and the high bitrate.
+        network.down.store(true, Ordering::Relaxed);
+        wait_event(&events, 120, "disconnected", |e| *e == Event::Connected(false));
+        wait_state(&events, 5, GAVE_UP, false, true, false);
+        assert!(ffmpeg_pids().is_empty());
+        network.down.store(false, Ordering::Relaxed);
+
+        // The server cannot be reached: given up after `GIVE_UP`, and not tried again.
+        drop(icecast);
+        config.set("server", "port", "18010");
+        let went_live = Instant::now();
+        streamer.send(Command::GoLive(Box::new(config)));
+        wait_state(&events, 5, "Reconnecting... (network connection failed)", false, true, true);
+        wait_state(&events, 20, GAVE_UP, false, true, false);
+        assert!(went_live.elapsed() >= GIVE_UP, "{:?}", went_live.elapsed());
+        std::thread::sleep(RETRY * 2);
+        assert_eq!(events.try_iter().collect::<Vec<_>>(), []);
+        drop(streamer);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -509,11 +509,14 @@ mod tests {
         let (tx, statuses) = channel();
         let recorder = spawn(SINK, move |status| drop(tx.send(status)));
         streamer.send(Stream::GoLive(Box::new(config.clone())));
-        // What the UI does with the connected state.
-        wait_event(&events, 15, "connected", |event| *event == Event::Connected(true));
+        // Never announced as connected, which is what starts a recording.
+        wait_event(&events, 15, "the refusal", |event| {
+            assert_ne!(*event, Event::Connected(true));
+            matches!(event, Event::State { wanted: false, .. })
+        });
+        // A segment that ends before it has audio leaves no files either.
         recorder.send(Command::Start(Box::new(config)));
         wait_event(&statuses, 15, "a segment", |status| status.starts_with("Recording: "));
-        wait_event(&events, 15, "disconnected", |event| *event == Event::Connected(false));
         recorder.send(Command::Stop);
         wait_event(&statuses, 15, "recording stopped", |status| status == "Recording stopped");
         let seen: Vec<String> = std::fs::read_dir(&folder).map(|dir| dir.map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();

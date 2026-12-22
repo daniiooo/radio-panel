@@ -262,7 +262,7 @@ pub fn classify_diagnostic(detail: &str, sink: &str) -> (&'static str, bool) {
     } else if d.contains("broken pipe") || d.contains("connection reset by peer") {
         // ffmpeg sends audio without reading the server's answer, so a refused password
         // or mount shows only as the server hanging up: Icecast closes (broken pipe),
-        // other servers reset. Runs that were on air for `STABLE_RUN` never get here.
+        // other servers reset. Once a run was on air for `STABLE_RUN` this is retried.
         ("server closed the connection; check password and mount", false)
     } else if d.contains("unknown encoder")
         || d.contains("error selecting an encoder")
