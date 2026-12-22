@@ -15,13 +15,17 @@ pub fn config_path() -> PathBuf {
 }
 
 /// configparser-style percent escaping: in-memory values hold the real text;
-/// on write every `%` becomes `%%`, on read every `%%` becomes `%`.
+/// on write every `%` becomes `%%`, on read every `%%` becomes `%`. Spaces at either
+/// end, which the parser would strip, are written as `%20`.
 fn escape(s: &str) -> String {
-    s.replace('%', "%%")
+    let s = s.replace('%', "%%");
+    let body = s.trim_start_matches(' ');
+    let core = body.trim_end_matches(' ');
+    format!("{}{core}{}", "%20".repeat(s.len() - body.len()), "%20".repeat(body.len() - core.len()))
 }
 
 fn unescape(s: &str) -> String {
-    s.replace("%%", "%")
+    s.split("%%").map(|part| part.replace("%20", " ")).collect::<Vec<_>>().join("%")
 }
 
 fn defaults() -> Ini {
@@ -266,6 +270,19 @@ mod tests {
         // Python's configparser keeps quotes around a value.
         assert_eq!(cfg.get("server", "stream_name"), "\"My Show\"");
         assert_eq!(cfg.get("server", "port"), "8000");
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn spaces_at_the_ends_survive() {
+        let dir = temp_dir("spaces");
+        let path = dir.join("radio-panel.conf");
+        for value in [" lead", "trail ", "  both  ", " ", "a% ", " %", "%20", "%%20 ", "in the middle"] {
+            let mut cfg = Config::load(&path).unwrap();
+            cfg.set("server", "source_password", value);
+            cfg.save().unwrap();
+            assert_eq!(Config::load(&path).unwrap().get("server", "source_password"), value);
+        }
         cleanup(&dir);
     }
 
