@@ -6,7 +6,7 @@ to an Icecast-compatible server through ffmpeg.
 
 ![The main window, live](docs/screenshot.png)
 
-- Go live with MP3, Opus or Vorbis. A lost connection is retried; after 15 seconds without a way through, streaming stops.
+- Go live with MP3, Opus or Vorbis. A lost connection is retried; after 20 seconds without a way through, or when it keeps dropping, streaming stops.
 - Track titles come from a text file or from a media player over MPRIS, and are sent
   to the server as stream metadata. Titles can also be typed by hand.
 - Local monitor of the stream on any output device, with separate stream and monitor

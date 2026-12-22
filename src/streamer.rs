@@ -145,6 +145,7 @@ pub fn spawn(sink: &str, on_event: impl Fn(Event) + Send + 'static) -> Handle {
         connected_at: Instant::now(),
         on_air: false,
         flowing_at: Instant::now(),
+        drops: 0,
         retry_at: None,
         child: None,
         run: 0,
@@ -154,15 +155,21 @@ pub fn spawn(sink: &str, on_event: impl Fn(Event) + Send + 'static) -> Handle {
     Handle { tx, thread: Some(std::thread::spawn(move || supervisor.run(rx))) }
 }
 
-const RETRY: Duration = Duration::from_secs(2);
+const RETRY: Duration = Duration::from_secs(3);
 /// Streaming stops once nothing has reached the server for this long. Longer than the
-/// 10 s Icecast holds the mount of a source it lost, so a short drop recovers.
-const GIVE_UP: Duration = Duration::from_secs(15);
+/// 11 s Icecast holds the mount of a source it lost, so a short drop recovers.
+const GIVE_UP: Duration = Duration::from_secs(20);
+/// An upload that hangs this long is dropped for a new connection. Not sooner: until
+/// the server lets go of the mount the old connection can resume, a new one is refused.
+const STUCK: Duration = Duration::from_secs(5);
+/// Streaming stops at this many drops in a row with less than `SETTLED` on air before
+/// each, so a bad network does not keep taking the mount from whoever fills in.
+const MAX_DROPS: u32 = 3;
+const SETTLED: Duration = Duration::from_secs(5 * 60);
 /// ffmpeg sends audio without waiting for the server's answer, so a run counts as
 /// connected only after this long: a refused one ends sooner (measured: under 0.5 s
-/// against a local Icecast and a proxying ingest server).
-/// shortcut: once on air, a server that takes longer to refuse is retried without
-/// limit, as each attempt counts as audio getting through; raise this if one does.
+/// against a local Icecast and a proxying ingest server). A later refusal counts as a
+/// drop, see `MAX_DROPS`.
 const REFUSED_WITHIN: Duration = Duration::from_secs(1);
 const STALL_PERIOD: Duration = Duration::from_secs(1);
 /// A run that was connected this long had a working encoder, password and mount, so
@@ -185,6 +192,8 @@ struct Supervisor<F> {
     on_air: bool,
     /// When audio last reached the server; the go-live before that.
     flowing_at: Instant,
+    /// Lost connections since one last held for `SETTLED`, or since the go-live.
+    drops: u32,
     retry_at: Option<Instant>,
     child: Option<Child>,
     /// Number of the current ffmpeg run; output of earlier runs is dropped.
@@ -222,6 +231,10 @@ impl<F: Fn(Event)> Supervisor<F> {
                 }
                 if self.want_live && self.flowing_at.elapsed() >= GIVE_UP {
                     self.give_up();
+                } else if self.connected && self.flowing_at.elapsed() >= STUCK {
+                    self.run_ended();
+                    self.end_process();
+                    self.schedule_retry("upload timeout: the connection stopped taking audio");
                 }
             }
         }
@@ -260,6 +273,7 @@ impl<F: Fn(Event)> Supervisor<F> {
         self.want_live = true;
         if self.child.is_none() {
             self.on_air = false;
+            self.drops = 0;
             self.flowing_at = Instant::now();
         }
         (self.on_event)(Event::Diagnostic(String::new()));
@@ -325,11 +339,19 @@ impl<F: Fn(Event)> Supervisor<F> {
         }
     }
 
+    fn run_ended(&mut self) {
+        if self.connected {
+            let lasted = self.connected_at.elapsed();
+            self.on_air |= lasted >= STABLE_RUN;
+            self.drops = if lasted >= SETTLED { 1 } else { self.drops + 1 };
+        }
+        self.set_connected(false);
+    }
+
     fn exited(&mut self) {
         let Some(mut child) = self.child.take() else { return };
         let code = child.wait().ok().and_then(|status| status.code()).unwrap_or(-1);
-        self.on_air |= self.connected && self.connected_at.elapsed() >= STABLE_RUN;
-        self.set_connected(false);
+        self.run_ended();
         if !self.want_live {
             return;
         }
@@ -350,6 +372,9 @@ impl<F: Fn(Event)> Supervisor<F> {
         // the connection that was lost.
         if self.on_air && !retry {
             (summary, retry) = ("connection lost", true);
+        }
+        if retry && self.drops >= MAX_DROPS {
+            (summary, retry) = ("the connection keeps dropping", false);
         }
         let detail = ffmpeg::scrub_diagnostic(config, reason);
         self.set_connected(false);
@@ -549,7 +574,7 @@ pub(crate) mod tests {
         wait_state(&events, 15, "No stream mount configured", false, true, false);
         assert!(ffmpeg_pids().is_empty());
 
-        // The server is down: refused, then retried with backoff, and it goes live
+        // The server is down: refused, then retried, and it goes live
         // as soon as the server is back.
         streamer.send(Command::GoLive(Box::new(config.clone())));
         wait_state(&events, 15, "Connecting...", false, false, true);
@@ -717,11 +742,12 @@ pub(crate) mod tests {
     }
 
     /// Network failures while on air: a short drop recovers although the server still
-    /// holds the mount and refuses at first; after `GIVE_UP` without a way through, or
-    /// with an upload that hangs, streaming stops instead of claiming to be live.
+    /// holds the mount and refuses at first, and an upload that hangs gets a new
+    /// connection. Streaming stops at the third drop in a row, and after `GIVE_UP`
+    /// without a way through.
     #[test]
     fn recovers_from_a_short_drop_and_gives_up_on_a_long_one() {
-        const GAVE_UP: &str = "Streaming stopped: nothing reached the server for 15 seconds";
+        const GAVE_UP: &str = "Streaming stopped: nothing reached the server for 20 seconds";
         let _live = LIVE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let dir = std::env::temp_dir().join(format!("radio-panel-test-network-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -764,9 +790,16 @@ pub(crate) mod tests {
         // ffmpeg fills first; hence the long wait and the high bitrate.
         network.down.store(true, Ordering::Relaxed);
         wait_event(&events, 120, "disconnected", |e| *e == Event::Connected(false));
-        wait_state(&events, 5, GAVE_UP, false, true, false);
+        wait_state(&events, 5, "Reconnecting... (network connection failed)", false, true, true);
         assert!(ffmpeg_pids().is_empty());
         network.down.store(false, Ordering::Relaxed);
+        wait_state(&events, GIVE_UP.as_secs(), "LIVE", true, false, true);
+
+        // The third drop with little time on air in between.
+        network.cut();
+        wait_state(&events, 5, "Streaming stopped: the connection keeps dropping", false, true, false);
+        std::thread::sleep(RETRY * 2);
+        assert!(ffmpeg_pids().is_empty());
 
         // The server cannot be reached: given up after `GIVE_UP`, and not tried again.
         drop(icecast);
@@ -774,7 +807,7 @@ pub(crate) mod tests {
         let went_live = Instant::now();
         streamer.send(Command::GoLive(Box::new(config)));
         wait_state(&events, 5, "Reconnecting... (network connection failed)", false, true, true);
-        wait_state(&events, 20, GAVE_UP, false, true, false);
+        wait_state(&events, GIVE_UP.as_secs() + 5, GAVE_UP, false, true, false);
         assert!(went_live.elapsed() >= GIVE_UP, "{:?}", went_live.elapsed());
         std::thread::sleep(RETRY * 2);
         assert_eq!(events.try_iter().collect::<Vec<_>>(), []);
