@@ -8,13 +8,17 @@ repository = "https://github.com/daniiooo/radio-panel"
 
 [dependencies]
 base64 = "0.23"
-# Drawn by the CPU (tiny-skia): the GPU renderer takes 140 MB more memory for this window.
-iced = { version = "0.14", default-features = false, features = ["tokio", "canvas", "tiny-skia", "crisp", "x11", "wayland"] }
+# Drawn by the GPU (wgpu), without one by the CPU (tiny-skia).
+iced = { version = "0.14", default-features = false, features = ["tokio", "canvas", "wgpu-bare", "tiny-skia", "crisp", "web-colors", "x11", "wayland"] }
 notify = "8"
 rfd = "0.18"
 rust-ini = "0.21"
 rustfft = "6"
 ureq = { version = "3", default-features = false }
+# Not used in the code: selects what iced's wgpu draws with, so keep to iced's version.
+# Only Vulkan: without a GPU, OpenGL and DirectX are emulated by the CPU, which takes far
+# more of it than tiny-skia, and wgpu would accept that.
+wgpu = { version = "27", default-features = false, features = ["vulkan"] }
 
 [target.'cfg(unix)'.dependencies]
 ksni = "0.4"

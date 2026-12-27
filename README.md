@@ -82,6 +82,8 @@ Environment variables:
 - `RADIO_PANEL_CONFIG`: use another config file.
 - `RADIO_PANEL_SINK`: use another sink name instead of `radio`, for test runs.
 - `RADIO_PANEL_TRACE=1`: print window and tray events.
+- `ICED_BACKEND=tiny-skia`: draw with the CPU, as the panel does without a GPU. It takes much
+  less memory.
 
 ## Tests
 

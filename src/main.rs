@@ -27,5 +27,11 @@ mod pw;
 mod tray;
 
 fn main() -> iced::Result {
+    // Mesa's Vulkan for the CPU (lavapipe) would be taken for a GPU; see wgpu in Cargo.toml.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("VK_LOADER_DRIVERS_DISABLE").is_none() {
+        // SAFETY: no other thread runs yet.
+        unsafe { std::env::set_var("VK_LOADER_DRIVERS_DISABLE", "*lvp*") };
+    }
     ui::run()
 }

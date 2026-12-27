@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use iced::futures::channel::{mpsc, oneshot};
 use iced::futures::{SinkExt, Stream, StreamExt};
-use iced::widget::{Column, button, canvas, checkbox, column, container, pick_list, row, scrollable, slider, space, text, text_input, toggler};
+use iced::widget::{Column, button, canvas, checkbox, column, container, pick_list, row, scrollable, slider, space, stack, text, text_input, toggler};
 use iced::theme::Palette;
 use iced::{Center, Color, Element, Fill, Font, Point, Rectangle, Renderer, Size, Subscription, Task, Theme};
 use iced::{keyboard, mouse, window};
@@ -37,6 +37,8 @@ static LIGHT: LazyLock<Theme> = LazyLock::new(|| {
     let palette = Palette { background: Color::from_rgb8(0xf6, 0xf7, 0xf8), text: Color::from_rgb8(0x23, 0x26, 0x29), primary: Color::from_rgb8(0x1f, 0x8a, 0xc7), success: GREEN, warning: YELLOW, danger: RED };
     Theme::custom("Radio Panel Light", palette)
 });
+/// iced's own font, with the tick and the arrow of its widgets.
+const ICONS: Font = Font::with_name("Iced-Icons");
 const BOLD: Font = Font { weight: iced::font::Weight::Bold, ..Font::DEFAULT };
 
 /// Upload rate samples kept for the network graph: 60 s at one per 200 ms.
@@ -846,7 +848,7 @@ impl App {
     }
 
     fn view(&self, id: window::Id) -> Element<'_, Message> {
-        if self.graph == Some(id) {
+        let content: Element<'_, Message> = if self.graph == Some(id) {
             let graph = Graph { history: &self.history, target: self.target_kbps() };
             canvas(graph).width(Fill).height(Fill).into()
         } else if self.details == Some(id) {
@@ -854,7 +856,10 @@ impl App {
             scrollable(container(text(details)).padding(12).width(Fill)).into()
         } else {
             self.view_main()
-        }
+        };
+        // Its own background: on Wayland the renderer (iced_tiny_skia 0.14) repaints the
+        // window's only in one of its two buffers when the theme changes, and the edges flicker.
+        container(content).width(Fill).height(Fill).style(|theme: &Theme| container::background(theme.palette().background)).into()
     }
 
     /// Settings cannot change while streaming or about to: the stream, the metadata and
@@ -868,9 +873,18 @@ impl App {
         input("", self.form.get(section, key)).on_input_maybe((!self.locked()).then_some(edit))
     }
 
-    fn flag<'a>(&self, label: &'a str, section: &'static str, key: &'static str) -> iced::widget::Checkbox<'a, Message> {
+    fn flag<'a>(&self, label: &'a str, section: &'static str, key: &'static str) -> Element<'a, Message> {
         let toggle = move |on: bool| Message::Field(section, key, on.to_string());
-        checkbox(self.form.get(section, key) == "true").label(label).on_toggle_maybe((!self.locked()).then_some(toggle))
+        let on = self.form.get(section, key) == "true";
+        let square = checkbox(on)
+            .label(label)
+            .on_toggle_maybe((!self.locked()).then_some(toggle))
+            .style(|theme, status| checkbox::Style { icon_color: Color::TRANSPARENT, ..checkbox::primary(theme, status) });
+        // The tick is a text of its own, for the reason given at `list`.
+        let tick = text(if on { "\u{f00c}" } else { "" }).font(ICONS).size(11).style(|theme| text::Style {
+            color: Some(checkbox::primary(theme, checkbox::Status::Active { is_checked: true }).icon_color),
+        });
+        stack![square, container(tick).center_x(16).center_y(Fill)].into()
     }
 
     /// A drop-down list; a read-only field while locked (a list cannot be disabled).
@@ -880,7 +894,7 @@ impl App {
         if self.locked() {
             input("", &current.map(|value| value.to_string()).unwrap_or_default()).into()
         } else {
-            pick_list(options, current, on_select).padding(PADDING).style(rounded_list).width(Fill).into()
+            list(options, current, "", on_select)
         }
     }
 
@@ -978,7 +992,7 @@ impl App {
             row![
                 // A switch: it acts at once, unlike the checkboxes of the settings page.
                 container(toggler(self.form.get("audio", "monitor_enabled") == "true").on_toggle(Message::Monitor)).width(LABEL),
-                pick_list(outputs, current, Message::Output).placeholder("Monitor output").padding(PADDING).style(rounded_list).width(Fill),
+                list(outputs, current, "Monitor output", Message::Output),
             ]
             .spacing(8)
             .align_y(Center),
@@ -1000,8 +1014,10 @@ impl App {
         content.into()
     }
 
+    /// Long names are cut to the width of the list on the first page: the software
+    /// renderer would write them past the edge of the open list.
     fn output_choices(&self) -> impl Iterator<Item = Choice> {
-        self.outputs.iter().map(|(name, description)| Choice { value: name.clone(), label: description.clone() })
+        self.outputs.iter().map(|(name, description)| Choice { value: name.clone(), label: fit(description, self.main_width - 140.0, 14.0, 1.0) })
     }
 
     fn view_settings(&self, unsaved: bool) -> Element<'_, Message> {
@@ -1167,9 +1183,24 @@ fn rounded(style: fn(&Theme, button::Status) -> button::Style) -> impl Fn(&Theme
     }
 }
 
-fn rounded_list(theme: &Theme, status: pick_list::Status) -> pick_list::Style {
-    let style = pick_list::default(theme, status);
-    pick_list::Style { border: style.border.rounded(RADIUS), ..style }
+/// A drop-down list. Its label and arrow are texts on top of it: what the widget writes
+/// itself the software renderer (iced_tiny_skia 0.14) does not clip to a scrolled page
+/// and does not always erase.
+fn list<'a, T: ToString + Clone + PartialEq + 'a>(
+    options: Vec<T>, current: Option<T>, placeholder: &'a str, on_select: impl Fn(T) -> Message + 'a,
+) -> Element<'a, Message> {
+    let color = |pick: fn(pick_list::Style) -> Color| move |theme: &Theme| text::Style { color: Some(pick(pick_list::default(theme, pick_list::Status::Active))) };
+    let label = match &current {
+        Some(value) => text(value.to_string()).style(color(|style| style.text_color)),
+        None => text(placeholder).style(color(|style| style.placeholder_color)),
+    };
+    let arrow = text("\u{e800}").font(ICONS).style(color(|style| style.handle_color));
+    let field = pick_list(options, current, on_select).handle(pick_list::Handle::None).padding(PADDING).width(Fill).style(|theme, status| {
+        let style = pick_list::default(theme, status);
+        pick_list::Style { text_color: Color::TRANSPARENT, border: style.border.rounded(RADIUS), ..style }
+    });
+    let label = container(label.wrapping(text::Wrapping::None)).width(Fill).clip(true);
+    stack![field, container(row![label, arrow].spacing(6)).padding(PADDING)].into()
 }
 
 fn input<'a>(placeholder: &str, value: &str) -> iced::widget::TextInput<'a, Message> {
