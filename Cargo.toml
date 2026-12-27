@@ -1,6 +1,6 @@
 [package]
 name = "radio-panel"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Tray panel for streaming what a player plays to Icecast"
 license = "MIT OR Apache-2.0"
