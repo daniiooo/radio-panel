@@ -25,3 +25,10 @@ zbus = { version = "6.9", default-features = false, features = ["comms", "tokio"
 tray-icon = { version = "0.29", default-features = false }
 wasapi = "0.28"
 windows = { version = "0.62", features = ["Foundation_Collections", "Media_Control", "Win32_System_SystemInformation", "Win32_UI_WindowsAndMessaging"] }
+
+[profile.release]
+strip = true
+
+# Backtraces keep file and line; a debugger does not see variables.
+[profile.dev]
+debug = "line-tables-only"
