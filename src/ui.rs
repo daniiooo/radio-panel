@@ -2,9 +2,12 @@
 
 use std::collections::VecDeque;
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(windows)]
+use std::net::{TcpListener as Listener, TcpStream};
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener as Listener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -14,11 +17,11 @@ use iced::widget::{Column, button, canvas, checkbox, column, container, pick_lis
 use iced::theme::Palette;
 use iced::{Center, Color, Element, Fill, Font, Point, Rectangle, Renderer, Size, Subscription, Task, Theme};
 use iced::{keyboard, mouse, window};
-use ksni::TrayMethods;
 
-use crate::config::{Config, config_path};
+use crate::config::{Config, config_path, home};
 use crate::spectrum::{BANDS, Spectrum};
-use crate::{meta, pw, recorder, streamer};
+use crate::tray::PanelTray;
+use crate::{meta, pw, recorder, streamer, tray};
 
 const GREEN: Color = Color::from_rgb8(0x2f, 0x9e, 0x44);
 const YELLOW: Color = Color::from_rgb8(0xf2, 0xc0, 0x37);
@@ -107,7 +110,7 @@ pub enum Message {
     Closed(window::Id),
     Resized(window::Id, Size),
     Quit,
-    Tray(ksni::Handle<PanelTray>),
+    Tray(tray::Handle),
     NoTray,
     SystemTheme(iced::theme::Mode),
     Tick,
@@ -150,7 +153,7 @@ struct App {
     quitting: bool,
     /// The desktop asks for a dark color scheme.
     dark: bool,
-    tray: Option<ksni::Handle<PanelTray>>,
+    tray: Option<tray::Handle>,
     main: Option<window::Id>,
     graph: Option<window::Id>,
     details: Option<window::Id>,
@@ -179,7 +182,7 @@ struct App {
     recording_status: String,
     save_hint: String,
     save_hint_until: Option<Instant>,
-    /// MPRIS players found when the Settings page was last opened.
+    /// Media players found when the Settings page was last opened.
     players: Vec<String>,
 
     audio_ready: bool,
@@ -214,13 +217,37 @@ fn forward<E: 'static>(tx: &mpsc::UnboundedSender<Message>, wrap: fn(E) -> Messa
 
 enum Instance {
     /// This is the panel for the sink; a later start connects here.
-    First(UnixListener),
+    First(Listener),
     /// Another panel holds the sink and was asked to show its window.
     Running,
 }
 
 /// Set at Quit: a panel that is quitting does not answer a new start.
 static QUITTING: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+fn listen(socket: &Path) -> std::io::Result<Listener> {
+    Listener::bind(socket)
+}
+
+#[cfg(unix)]
+fn connect(socket: &Path) -> std::io::Result<UnixStream> {
+    UnixStream::connect(socket)
+}
+
+/// Rust has no Unix sockets on Windows: a loopback port, whose number is in the file.
+#[cfg(windows)]
+fn listen(socket: &Path) -> std::io::Result<Listener> {
+    let listener = Listener::bind(("127.0.0.1", 0))?;
+    std::fs::write(socket, listener.local_addr()?.port().to_string())?;
+    Ok(listener)
+}
+
+#[cfg(windows)]
+fn connect(socket: &Path) -> std::io::Result<TcpStream> {
+    let port = std::fs::read_to_string(socket)?.parse().map_err(std::io::Error::other)?;
+    TcpStream::connect(("127.0.0.1", port))
+}
 
 /// One panel per sink: the first start holds a lock in `dir` (the kernel drops it
 /// with the process, also on a crash) and listens on a socket beside it. A panel
@@ -234,7 +261,7 @@ fn claim(dir: &Path, sink: &str) -> std::io::Result<Instance> {
         Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) => {
             let mut answer = [0];
-            let answered = UnixStream::connect(&socket).and_then(|mut stream| {
+            let answered = connect(&socket).and_then(|mut stream| {
                 stream.set_read_timeout(Some(Duration::from_secs(2)))?;
                 stream.read(&mut answer)
             });
@@ -251,12 +278,12 @@ fn claim(dir: &Path, sink: &str) -> std::io::Result<Instance> {
     std::mem::forget(lock); // held until the process ends
     // A crashed panel leaves its socket behind.
     let _ = std::fs::remove_file(&socket);
-    Ok(Instance::First(UnixListener::bind(&socket)?))
+    Ok(Instance::First(listen(&socket)?))
 }
 
 /// Answer each later start with one byte once `show` has asked for the window; a
 /// start that `show` turns down gets no answer.
-fn answer(listener: UnixListener, show: impl Fn() -> bool) {
+fn answer(listener: Listener, show: impl Fn() -> bool) {
     for mut stream in listener.incoming().flatten() {
         if show() {
             let _ = stream.write_all(b"1");
@@ -277,6 +304,9 @@ fn boot() -> (App, Task<Message>) {
     };
     let config = Config::load(&config_path()).unwrap_or_else(|error| {
         eprintln!("radio-panel: {error}");
+        // There is no console to read that on.
+        #[cfg(windows)]
+        rfd::MessageDialog::new().set_title("Radio Panel").set_description(format!("{}: {error}", config_path().display())).show();
         std::process::exit(1);
     });
     let (tx, rx) = mpsc::unbounded();
@@ -299,7 +329,10 @@ fn boot() -> (App, Task<Message>) {
     };
     let hidden = std::env::args().any(|argument| argument == "--hidden");
     let show = if hidden { Task::none() } else { Task::done(Message::ToggleMain) };
-    (App::new(config, Some(backend)), Task::batch([iced::system::theme().map(Message::SystemTheme), show]))
+    let app = App::new(config, Some(backend));
+    #[cfg(windows)]
+    app.restore_audio();
+    (app, Task::batch([iced::system::theme().map(Message::SystemTheme), show]))
 }
 
 /// Run `teardown` on a thread of its own and wait for it, at most `limit`. Whether it
@@ -324,7 +357,10 @@ fn toggle(slot: &mut Option<window::Id>, name: &str, size: Size, min_size: Size)
             let (id, task) = window::open(window::Settings {
                 size,
                 min_size: Some(min_size),
+                #[cfg(unix)]
                 platform_specific: window::settings::PlatformSpecific { application_id: "radio-panel".into(), ..Default::default() },
+                #[cfg(windows)]
+                icon: window::icon::from_rgba(tray_pixels(false).concat(), 64, 64).ok(),
                 ..Default::default()
             });
             *slot = Some(id);
@@ -422,6 +458,7 @@ impl App {
             Message::Quit => {
                 trace("QUIT");
                 self.quitting = true;
+                self.keep_volumes();
                 QUITTING.store(true, Ordering::SeqCst);
                 // Dropping the backend waits for ffmpeg and the sink: not on this thread.
                 let backend = self.backend.take();
@@ -478,11 +515,7 @@ impl App {
             }
             Message::Save => self.save(),
             Message::Monitor(on) => {
-                // Saved at once, without the other fields being edited.
-                for config in [&mut self.config, &mut self.form] {
-                    config.set("audio", "monitor_enabled", &on.to_string());
-                }
-                let _ = self.config.save();
+                self.keep(&[("monitor_enabled", &on.to_string())]);
                 if self.audio_ready {
                     self.audio(pw::Command::Monitor(on));
                 }
@@ -490,7 +523,12 @@ impl App {
                     self.local_volume = None;
                 }
             }
-            Message::Output(choice) => self.audio(pw::Command::Output(choice.value)),
+            Message::Output(choice) => {
+                if cfg!(windows) {
+                    self.keep(&[("monitor_output", &choice.value)]);
+                }
+                self.audio(pw::Command::Output(choice.value));
+            }
             Message::StreamVolume(percent) => {
                 self.stream_volume = Some(percent);
                 self.volume_touched = Some(Instant::now());
@@ -504,15 +542,15 @@ impl App {
             Message::BrowseTrackFile => {
                 let dialog = rfd::AsyncFileDialog::new()
                     .set_title("Track info file")
-                    .set_directory(std::env::var("HOME").unwrap_or_default())
+                    .set_directory(home())
                     .add_filter("Text files", &["txt"])
                     .add_filter("All files", &["*"]);
                 return Task::future(dialog.pick_file()).and_then(|file| Task::done(picked("metadata", "track_file", file)));
             }
             Message::BrowseFolder => {
                 let folder = match self.form.get("recording", "folder") {
-                    "" => std::env::var("HOME").unwrap_or_default(),
-                    folder => folder.to_string(),
+                    "" => home(),
+                    folder => folder.into(),
                 };
                 let dialog = rfd::AsyncFileDialog::new().set_title("Recording folder").set_directory(folder);
                 return Task::future(dialog.pick_folder()).and_then(|folder| Task::done(picked("recording", "folder", folder)));
@@ -561,6 +599,40 @@ impl App {
         }
     }
 
+    /// Set audio settings that act at once and save them, without the other fields being
+    /// edited.
+    fn keep(&mut self, settings: &[(&str, &str)]) {
+        for config in [&mut self.config, &mut self.form] {
+            for (key, value) in settings {
+                config.set("audio", key, value);
+            }
+        }
+        let _ = self.config.save();
+    }
+
+    /// Windows does not remember the volumes (WirePlumber does): save changed ones.
+    fn keep_volumes(&mut self) {
+        let volumes = [("stream_volume", self.stream_volume), ("monitor_volume", self.local_volume)];
+        let changed: Vec<_> = volumes
+            .into_iter()
+            .filter_map(|(key, percent)| Some((key, percent?.to_string())))
+            .filter(|(key, percent)| cfg!(windows) && !self.setting_is("audio", key, percent))
+            .collect();
+        if !changed.is_empty() {
+            self.keep(&changed.iter().map(|(key, percent)| (*key, percent.as_str())).collect::<Vec<_>>());
+        }
+    }
+
+    /// Bring the audio thread to the saved settings.
+    #[cfg(windows)]
+    fn restore_audio(&self) {
+        let volume = |key| self.config.get("audio", key).parse().unwrap_or(100).min(100);
+        self.audio(pw::Command::StreamVolume(volume("stream_volume")));
+        self.audio(pw::Command::LocalVolume(volume("monitor_volume")));
+        self.audio(pw::Command::Output(self.config.get("audio", "monitor_output").to_string()));
+        self.audio(pw::Command::Source(self.config.get("audio", "source").to_string()));
+    }
+
     fn setting_is(&self, section: &str, key: &str, value: &str) -> bool {
         self.config.get(section, key) == value
     }
@@ -584,7 +656,7 @@ impl App {
         let Some(handle) = self.tray.clone() else { return Task::none() };
         let (live, wanted, status) = (self.live, self.want_live, self.status.clone());
         Task::future(async move {
-            handle.update(|tray| (tray.live, tray.wanted, tray.status) = (live, wanted, status)).await;
+            handle.update(move |tray| (tray.live, tray.wanted, tray.status) = (live, wanted, status)).await;
         })
         .discard()
     }
@@ -703,6 +775,10 @@ impl App {
             self.save_hint.clear();
         }
         self.check_silence();
+        // Not at every step of a drag.
+        if self.volume_touched.is_none_or(|touched| touched.elapsed() > Duration::from_secs(1)) {
+            self.keep_volumes();
+        }
         if self.autoconnect_at.is_some_and(|at| now >= at) {
             self.autoconnect_at = None;
             if self.should_autoconnect() {
@@ -748,6 +824,8 @@ impl App {
         };
         self.save_hint_until = Some(Instant::now() + Duration::from_secs(4));
         self.push(meta::Command::Configure(Box::new(self.config.clone())));
+        #[cfg(windows)]
+        self.restore_audio();
     }
 
     fn theme(&self, _id: window::Id) -> Theme {
@@ -878,9 +956,18 @@ impl App {
         ]
         .spacing(6);
 
-        let outputs: Vec<Choice> = self.outputs.iter().map(|(name, description)| Choice { value: name.clone(), label: description.clone() }).collect();
+        // On Windows the stream comes from one of the outputs; the monitor cannot play there.
+        let source = self.config.get("audio", "source");
+        let outputs: Vec<Choice> = self.output_choices().filter(|choice| choice.value != source).collect();
         let current = outputs.iter().find(|choice| Some(&choice.value) == self.current_output.as_ref()).cloned();
+        #[cfg(unix)]
         let hint = format!("Players routed to the output \"{}\" go on stream.", pw::sink_description(&pw::sink_name()));
+        #[cfg(windows)]
+        let hint = match self.output_choices().find(|choice| choice.value == source) {
+            Some(choice) => format!("What plays on the output \"{choice}\" goes on stream."),
+            None if source.is_empty() => "Choose the output to stream from under Settings.".into(),
+            None => "The output to stream from is not connected.".into(),
+        };
         let levels = column![
             caption("LEVELS"),
             level("Stream", self.stream_volume, "--", Message::StreamVolume),
@@ -910,6 +997,10 @@ impl App {
         content.into()
     }
 
+    fn output_choices(&self) -> impl Iterator<Item = Choice> {
+        self.outputs.iter().map(|(name, description)| Choice { value: name.clone(), label: description.clone() })
+    }
+
     fn view_settings(&self, unsaved: bool) -> Element<'_, Message> {
         let formats: Vec<Choice> = FORMATS.iter().map(|(value, label)| Choice { value: value.to_string(), label: label.to_string() }).collect();
         let format = formats.iter().find(|choice| choice.value == self.form.get("audio", "format")).or(formats.first()).cloned();
@@ -930,15 +1021,29 @@ impl App {
             ),
             self.flag("Connect automatically on startup", "server", "autoconnect"),
         ];
-        let audio = column![
-            caption("AUDIO"),
+        let mut audio = column![caption("AUDIO")];
+        if cfg!(windows) {
+            let source = self.form.get("audio", "source");
+            let mut choices = vec![Choice { value: String::new(), label: "None".into() }];
+            choices.extend(self.output_choices());
+            // A saved output that is unplugged stays selectable.
+            if !choices.iter().any(|choice| choice.value == source) {
+                choices.push(Choice { value: source.into(), label: "Not connected".into() });
+            }
+            let current = choices.iter().find(|choice| choice.value == source).cloned();
+            audio = audio
+                .push(top("Stream from", self.choose(choices, current, |choice: Choice| Message::Field("audio", "source", choice.value))))
+                .push(text("Everything on this output goes on stream. Give the player one that nothing else uses.").size(12).style(text::secondary));
+        }
+        let audio = audio.extend([
             row![
                 top("Format", self.choose(formats, format, |choice: Choice| Message::Field("audio", "format", choice.value))),
                 top("Bitrate (kbps)", self.choose(BITRATES.to_vec(), bitrate, |bitrate: &str| Message::Field("audio", "bitrate", bitrate.to_string()))),
             ]
-            .spacing(8),
-            row![text("Warn after"), self.field("audio", "silence_warning_seconds").width(60), text("seconds of silence (0 = never)")].spacing(8).align_y(Center),
-        ];
+            .spacing(8)
+            .into(),
+            row![text("Warn after"), self.field("audio", "silence_warning_seconds").width(60), text("seconds of silence (0 = never)")].spacing(8).align_y(Center).into(),
+        ]);
         let station = column![
             caption("STATION"),
             pair(top("Stream name", self.field("server", "stream_name")), top("Genre", self.field("server", "genre"))),
@@ -992,7 +1097,7 @@ impl App {
     fn subscription(&self) -> Subscription<Message> {
         let mut subscriptions = vec![
             Subscription::run(backend_events),
-            Subscription::run(tray),
+            Subscription::run(tray_events),
             window::close_events().map(Message::Closed),
             window::resize_events().map(|(id, size)| Message::Resized(id, size)),
             iced::time::every(TICK).map(|_| Message::Tick),
@@ -1206,67 +1311,23 @@ impl canvas::Program<Message> for Graph<'_> {
     }
 }
 
-pub struct PanelTray {
-    tx: mpsc::Sender<Message>,
-    live: bool,
-    wanted: bool,
-    status: String,
-}
-
-impl PanelTray {
-    fn item(label: &str, message: Message) -> ksni::MenuItem<Self> {
-        ksni::menu::StandardItem {
-            label: label.into(),
-            activate: Box::new(move |tray: &mut Self| drop(tray.tx.try_send(message.clone()))),
-            ..Default::default()
+/// The tray icon as 64x64 RGBA: a disc with a white dot, red while live, grey otherwise.
+pub fn tray_pixels(live: bool) -> Vec<[u8; 4]> {
+    let disc: [f32; 3] = if live { [224.0, 56.0, 75.0] } else { [138.0, 138.0, 138.0] };
+    let mut pixels = Vec::with_capacity(64 * 64);
+    for y in 0..64 {
+        for x in 0..64 {
+            let distance = ((x as f32 - 31.5).powi(2) + (y as f32 - 31.5).powi(2)).sqrt();
+            // Coverage of the pixel by the disc (radius 24) and by the dot (radius 8).
+            let (inside, dot) = ((24.5 - distance).clamp(0.0, 1.0), (8.5 - distance).clamp(0.0, 1.0));
+            let [red, green, blue] = disc.map(|channel| (channel + (255.0 - channel) * dot) as u8);
+            pixels.push([red, green, blue, (inside * 255.0) as u8]);
         }
-        .into()
     }
+    pixels
 }
 
-impl ksni::Tray for PanelTray {
-    fn id(&self) -> String {
-        "radio-panel".into()
-    }
-
-    fn title(&self) -> String {
-        "Radio Panel".into()
-    }
-
-    /// A disc with a white dot: red while live, grey otherwise.
-    fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-        let disc: [f32; 3] = if self.live { [224.0, 56.0, 75.0] } else { [138.0, 138.0, 138.0] };
-        let mut data = Vec::with_capacity(64 * 64 * 4);
-        for y in 0..64 {
-            for x in 0..64 {
-                let distance = ((x as f32 - 31.5).powi(2) + (y as f32 - 31.5).powi(2)).sqrt();
-                // Coverage of the pixel by the disc (radius 24) and by the dot (radius 8).
-                let (inside, dot) = ((24.5 - distance).clamp(0.0, 1.0), (8.5 - distance).clamp(0.0, 1.0));
-                data.push((inside * 255.0) as u8);
-                data.extend(disc.map(|channel| (channel + (255.0 - channel) * dot) as u8));
-            }
-        }
-        vec![ksni::Icon { width: 64, height: 64, data }]
-    }
-
-    fn tool_tip(&self) -> ksni::ToolTip {
-        ksni::ToolTip { title: format!("Radio Panel - {}", self.status), ..Default::default() }
-    }
-
-    fn activate(&mut self, _x: i32, _y: i32) {
-        let _ = self.tx.try_send(Message::ToggleMain);
-    }
-
-    fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
-        vec![
-            Self::item(if self.wanted { "Stop streaming" } else { "Go Live" }, Message::ToggleLive),
-            Self::item("Show / Hide", Message::ToggleMain),
-            Self::item("Quit", Message::Quit),
-        ]
-    }
-}
-
-fn tray() -> impl Stream<Item = Message> {
+fn tray_events() -> impl Stream<Item = Message> {
     iced::stream::channel(16, async |mut output| {
         let tray = PanelTray { tx: output.clone(), live: false, wanted: false, status: "Off air".into() };
         // The handle keeps the tray registered: this one for the life of the stream.
@@ -1537,7 +1598,7 @@ mod tests {
         // becomes the panel.
         let lock = std::fs::File::create(dir.join("radio-panel-radio-dev-q.lock")).unwrap();
         lock.try_lock().unwrap();
-        let quitting = UnixListener::bind(dir.join("radio-panel-radio-dev-q.sock")).unwrap();
+        let quitting = listen(&dir.join("radio-panel-radio-dev-q.sock")).unwrap();
         std::thread::spawn(move || answer(quitting, || false));
         let ends = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(300));

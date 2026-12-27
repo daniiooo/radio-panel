@@ -9,8 +9,8 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::config::Config;
-use crate::ffmpeg::{audio_encoding, die_with_parent, no_fallback, safe_filename_component, terminate};
+use crate::config::{Config, home};
+use crate::ffmpeg::{audio_encoding, input_args, safe_filename_component, start, terminate};
 
 pub const CUE_HEADER: &str = "# Radio Panel track cues (seconds from segment start)\n";
 
@@ -23,13 +23,9 @@ pub fn command(config: &Config, sink: &str, path: &Path) -> Vec<String> {
         "-loglevel".into(),
         "warning".into(),
         "-nostdin".into(),
-        "-f".into(),
-        "pulse".into(),
-        "-i".into(),
-        format!("{sink}.monitor"),
-        "-ac".into(),
-        "2".into(),
     ];
+    cmd.extend(input_args(sink));
+    cmd.extend(["-ac".into(), "2".into()]);
     cmd.extend(codec_args.iter().copied().map(String::from));
     cmd.push("-b:a".into());
     cmd.push(format!("{bitrate}k"));
@@ -188,9 +184,16 @@ impl<F: Fn(String)> Supervisor<F> {
             let args = command(config, &self.sink, &path);
             let mut ffmpeg = std::process::Command::new(&args[0]);
             ffmpeg.args(&args[1..]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-            die_with_parent(&mut ffmpeg);
-            no_fallback(&mut ffmpeg);
-            Ok((ffmpeg.spawn()?, cue, path))
+            match start(&mut ffmpeg) {
+                Ok(child) => Ok((child, cue, path)),
+                Err(error) => {
+                    // No segment: a retry must not add a cue file each time. Windows deletes
+                    // only closed files.
+                    drop(cue);
+                    let _ = std::fs::remove_file(path.with_extension("cue"));
+                    Err(error)
+                }
+            }
         })();
         match started {
             Ok((child, cue, path)) => {
@@ -250,15 +253,23 @@ impl<F: Fn(String)> Supervisor<F> {
 /// `~` and `~/...` mean the home directory.
 /// ponytail: `~user` is not expanded; nothing writes such a path into the config.
 pub(crate) fn expand_user(path: &str) -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_default();
     match path.strip_prefix('~') {
-        Some("") => PathBuf::from(home),
-        Some(rest) if rest.starts_with('/') => PathBuf::from(home + rest),
+        Some("") => home(),
+        Some(rest) if rest.starts_with(std::path::is_separator) => home().join(rest.trim_start_matches(std::path::is_separator)),
         _ => PathBuf::from(path),
     }
 }
 
 /// Local time as `YYYYmmdd-HHMMSS`.
+#[cfg(windows)]
+pub(crate) fn timestamp() -> String {
+    // SAFETY: takes nothing and only returns a value.
+    let now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    format!("{:04}{:02}{:02}-{:02}{:02}{:02}", now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond)
+}
+
+/// Local time as `YYYYmmdd-HHMMSS`.
+#[cfg(unix)]
 pub(crate) fn timestamp() -> String {
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     unsafe {
@@ -268,7 +279,7 @@ pub(crate) fn timestamp() -> String {
     format!("{:04}{:02}{:02}-{:02}{:02}{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::path::Path;
@@ -385,6 +396,7 @@ mod tests {
         let home = std::env::var("HOME").unwrap();
         assert_eq!(expand_user("~"), PathBuf::from(&home));
         assert_eq!(expand_user("~/Radio Recordings"), PathBuf::from(format!("{home}/Radio Recordings")));
+        assert_eq!(expand_user("~//x"), PathBuf::from(format!("{home}/x")));
         assert_eq!(expand_user("~other/x"), PathBuf::from("~other/x"));
         assert_eq!(expand_user("/tmp/a~b"), PathBuf::from("/tmp/a~b"));
         let stamp = timestamp();

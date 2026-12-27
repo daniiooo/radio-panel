@@ -3,10 +3,14 @@
 
 use std::collections::HashMap;
 
-use zbus::blocking::Connection;
-use zbus::zvariant::OwnedValue;
+pub use zbus::Connection;
+use zbus::OwnedVariant;
 
 const PREFIX: &str = "org.mpris.MediaPlayer2.";
+
+pub fn connect() -> zbus::Result<Connection> {
+    zbus::block_on(Connection::session())
+}
 
 /// The player id in a bus name: `org.mpris.MediaPlayer2.chromium.instance20954` is
 /// `chromium`. Players that run more than once add `.instance<pid>`.
@@ -20,19 +24,19 @@ fn player_id(bus_name: &str) -> Option<&str> {
 }
 
 fn bus_names(connection: &Connection) -> zbus::Result<Vec<String>> {
-    let reply = connection.call_method(
+    let reply = zbus::block_on(connection.call_method(
         Some("org.freedesktop.DBus"),
         "/org/freedesktop/DBus",
         Some("org.freedesktop.DBus"),
         "ListNames",
         &(),
-    )?;
+    ))?;
     reply.body().deserialize()
 }
 
 /// The players on the session bus by id, sorted, each once.
 pub fn players() -> Vec<String> {
-    let names = Connection::session().and_then(|connection| bus_names(&connection)).unwrap_or_default();
+    let names = connect().and_then(|connection| bus_names(&connection)).unwrap_or_default();
     let mut ids: Vec<String> = names.iter().filter_map(|name| player_id(name)).map(str::to_string).collect();
     ids.sort();
     ids.dedup();
@@ -40,7 +44,7 @@ pub fn players() -> Vec<String> {
 }
 
 /// "Artist - Title" from a player's state; `None` when it plays nothing.
-fn title_from(status: &str, metadata: &HashMap<String, OwnedValue>) -> Option<String> {
+fn title_from(status: &str, metadata: &HashMap<String, OwnedVariant>) -> Option<String> {
     if status == "Stopped" {
         // AIMP keeps "-" as title and artist while stopped.
         return None;
@@ -52,11 +56,7 @@ fn title_from(status: &str, metadata: &HashMap<String, OwnedValue>) -> Option<St
         .and_then(|value| Vec::<String>::try_from(value.try_clone().ok()?).ok())
         .unwrap_or_default();
     let artist = artists.iter().map(|a| a.trim()).filter(|a| !a.is_empty()).collect::<Vec<_>>().join(", ");
-    match (artist.as_str(), title.trim()) {
-        (_, "") => None,
-        ("", title) => Some(title.to_string()),
-        (artist, title) => Some(format!("{artist} - {title}")),
-    }
+    crate::meta::artist_title(&artist, &title)
 }
 
 /// The title the first running player with this id plays now. An error means the
@@ -73,18 +73,17 @@ pub fn current_title(connection: &Connection, id: &str) -> zbus::Result<Option<S
 }
 
 fn player_title(connection: &Connection, name: &str) -> Option<String> {
-    let reply = connection
-        .call_method(
-            Some(name),
-            "/org/mpris/MediaPlayer2",
-            Some("org.freedesktop.DBus.Properties"),
-            "GetAll",
-            &("org.mpris.MediaPlayer2.Player",),
-        )
-        .ok()?;
-    let properties: HashMap<String, OwnedValue> = reply.body().deserialize().ok()?;
+    let reply = zbus::block_on(connection.call_method(
+        Some(name),
+        "/org/mpris/MediaPlayer2",
+        Some("org.freedesktop.DBus.Properties"),
+        "GetAll",
+        &("org.mpris.MediaPlayer2.Player",),
+    ))
+    .ok()?;
+    let properties: HashMap<String, OwnedVariant> = reply.body().deserialize().ok()?;
     let status = properties.get("PlaybackStatus").and_then(|v| String::try_from(v.try_clone().ok()?).ok())?;
-    let metadata: HashMap<String, OwnedValue> =
+    let metadata: HashMap<String, OwnedVariant> =
         properties.get("Metadata").and_then(|v| HashMap::try_from(v.try_clone().ok()?).ok()).unwrap_or_default();
     title_from(&status, &metadata)
 }
@@ -97,7 +96,7 @@ pub(crate) mod tests {
     pub(crate) static FAKE_PLAYERS: std::sync::Mutex<std::collections::BTreeMap<String, Option<String>>> =
         std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-    use zbus::zvariant::Value;
+    use zbus::Variant;
 
     #[test]
     fn x1_player_id() {
@@ -114,8 +113,8 @@ pub(crate) mod tests {
         let metadata = |title: &str, artists: &[&str]| {
             let artists: Vec<String> = artists.iter().map(|a| a.to_string()).collect();
             HashMap::from([
-                ("xesam:title".to_string(), OwnedValue::try_from(Value::from(title)).unwrap()),
-                ("xesam:artist".to_string(), OwnedValue::try_from(Value::from(artists)).unwrap()),
+                ("xesam:title".to_string(), OwnedVariant::try_from(Variant::from(title)).unwrap()),
+                ("xesam:artist".to_string(), OwnedVariant::try_from(Variant::from(artists)).unwrap()),
             ])
         };
         let m = metadata("砂の惑星", &["ハチ", " 初音ミク "]);

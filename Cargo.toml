@@ -2,19 +2,26 @@
 name = "radio-panel"
 version = "0.1.0"
 edition = "2024"
-description = "Tray panel for streaming a PipeWire sink to Icecast"
+description = "Tray panel for streaming what a player plays to Icecast"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/daniiooo/radio-panel"
 
 [dependencies]
 base64 = "0.23"
 iced = { version = "0.14", features = ["tokio", "canvas"] }
-ksni = "0.3"
-libc = "0.2"
 notify = "8"
-pipewire = "0.10"
 rfd = "0.18"
 rust-ini = "0.21"
 rustfft = "6"
 ureq = { version = "3", default-features = false }
-zbus = { version = "5", default-features = false, features = ["blocking-api", "tokio"] }
+
+[target.'cfg(unix)'.dependencies]
+ksni = "0.4"
+libc = "0.2"
+pipewire = "0.10"
+zbus = { version = "6.9", default-features = false, features = ["comms", "tokio"] }
+
+[target.'cfg(windows)'.dependencies]
+tray-icon = { version = "0.29", default-features = false }
+wasapi = "0.28"
+windows = { version = "0.62", features = ["Foundation_Collections", "Media_Control", "Win32_System_SystemInformation", "Win32_UI_WindowsAndMessaging"] }

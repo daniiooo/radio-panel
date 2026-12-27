@@ -1,17 +1,22 @@
-
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use ini::{EscapePolicy, Ini, LineSeparator, ParseOption, WriteOption};
 
-/// Value of RADIO_PANEL_CONFIG if set and non-empty, else $HOME/.config/radio-panel.conf.
+pub fn home() -> PathBuf {
+    std::env::home_dir().unwrap_or_default()
+}
+
+/// Value of RADIO_PANEL_CONFIG if set and non-empty, else ~/.config/radio-panel.conf, on
+/// Windows %APPDATA%\radio-panel.conf.
 pub fn config_path() -> PathBuf {
     if let Some(p) = std::env::var("RADIO_PANEL_CONFIG").ok().filter(|s| !s.is_empty()) {
         return PathBuf::from(p);
     }
-    let home = std::env::var("HOME").unwrap_or_default();
-    PathBuf::from(home).join(".config").join("radio-panel.conf")
+    let dir = if cfg!(windows) { std::env::var_os("APPDATA").map(PathBuf::from) } else { None };
+    dir.unwrap_or_else(|| home().join(".config")).join("radio-panel.conf")
 }
 
 /// configparser-style percent escaping: in-memory values hold the real text;
@@ -30,9 +35,8 @@ fn unescape(s: &str) -> String {
 
 fn defaults() -> Ini {
     let mut ini = Ini::new();
-    let home = std::env::var("HOME").unwrap_or_default();
-    let folder = format!("{home}/Radio Recordings");
-    let track_file = format!("{home}/now-playing.txt");
+    let folder = home().join("Radio Recordings").to_string_lossy().into_owned();
+    let track_file = home().join("now-playing.txt").to_string_lossy().into_owned();
     let rows = [
         ("server", "host", ""),
         ("server", "port", "8000"),
@@ -53,7 +57,7 @@ fn defaults() -> Ini {
         ("recording", "save_titles", "false"),
         ("recording", "folder", folder.as_str()),
         ("metadata", "track_file", track_file.as_str()),
-        // An MPRIS player id; empty means the track file.
+        // The id of a media player; empty means the track file.
         ("metadata", "player", ""),
     ];
     for (s, k, v) in rows {
@@ -123,7 +127,8 @@ impl Config {
     }
 
     /// Atomically write to `self.path`: a 0600 temp file in the same directory,
-    /// then rename over the target. The temp file is removed on any error.
+    /// then rename over the target. The temp file is removed on any error. On Windows
+    /// the profile folder already keeps other users out.
     pub fn save(&self) -> std::io::Result<()> {
         let path = &self.path;
         if let Some(parent) = path.parent() {
@@ -144,11 +149,11 @@ impl Config {
         }
 
         let written = (|| -> std::io::Result<()> {
-            let mut f = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temp)?;
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            options.mode(0o600);
+            let mut f = options.open(&temp)?;
             out.write_to_opt(
                 &mut f,
                 WriteOption {
@@ -168,7 +173,7 @@ impl Config {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;

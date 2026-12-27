@@ -1,4 +1,4 @@
-//! The track title: read from a watched file or a player (MPRIS), or set by hand, and pushed to Icecast
+//! The track title: read from a watched file or a player, or set by hand, and pushed to Icecast
 //! as stream metadata. One thread; commands go in over a channel, events come out
 //! through a callback that runs on that thread.
 
@@ -24,6 +24,15 @@ pub fn read_track(path: &Path) -> Option<String> {
         None
     } else {
         Some(first.to_string())
+    }
+}
+
+/// "Artist - Title" as a player reports them; `None` without a title.
+pub fn artist_title(artist: &str, title: &str) -> Option<String> {
+    match (artist.trim(), title.trim()) {
+        (_, "") => None,
+        ("", title) => Some(title.to_string()),
+        (artist, title) => Some(format!("{artist} - {title}")),
     }
 }
 
@@ -182,9 +191,9 @@ fn poll_player(id: String, stop: Arc<AtomicBool>, tx: Sender<Msg>) {
     }
 }
 
-fn player_title(connection: &mut Option<zbus::blocking::Connection>, id: &str) -> Option<String> {
+fn player_title(connection: &mut Option<crate::mpris::Connection>, id: &str) -> Option<String> {
     if connection.is_none() {
-        *connection = zbus::blocking::Connection::session().ok();
+        *connection = crate::mpris::connect().ok();
     }
     match connection.as_ref().map(|connection| crate::mpris::current_title(connection, id)) {
         Some(Ok(title)) => title,
@@ -493,7 +502,7 @@ impl<F: Fn(Event)> Pusher<F> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::path::PathBuf;

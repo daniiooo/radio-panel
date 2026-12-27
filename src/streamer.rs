@@ -405,9 +405,7 @@ fn spawn_ffmpeg(args: &[String], run: u64, tx: Sender<Msg>) -> std::io::Result<C
     let (mut reader, writer) = std::io::pipe()?;
     let mut command = std::process::Command::new(&args[0]);
     command.args(&args[1..]).stdin(Stdio::null()).stdout(writer.try_clone()?).stderr(writer);
-    ffmpeg::die_with_parent(&mut command);
-    ffmpeg::no_fallback(&mut command);
-    let child = command.spawn()?;
+    let child = ffmpeg::start(&mut command)?;
     drop(command); // closes our copies of the pipe's write end, so the reader sees its end
     std::thread::spawn(move || {
         let mut buffer = [0u8; 4096];
@@ -421,7 +419,7 @@ fn spawn_ffmpeg(args: &[String], run: u64, tx: Sender<Msg>) -> std::io::Result<C
     Ok(child)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) mod tests {
     use super::*;
     use crate::pw::tests::{pactl, wait_for};

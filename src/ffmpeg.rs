@@ -1,13 +1,42 @@
-
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use crate::config::Config;
 
+/// Start `ffmpeg`, whose input is `input_args`.
+pub fn start(ffmpeg: &mut Command) -> std::io::Result<Child> {
+    #[cfg(unix)]
+    {
+        die_with_parent(ffmpeg);
+        no_fallback(ffmpeg);
+        ffmpeg.spawn()
+    }
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        crate::pw::feed(ffmpeg.creation_flags(CREATE_NO_WINDOW))
+    }
+}
+
+/// The stream audio as ffmpeg input: the monitor of `sink`, on Windows its standard
+/// input.
+pub fn input_args(sink: &str) -> Vec<String> {
+    if cfg!(windows) {
+        let rate = crate::pw::CAPTURE_RATE.to_string();
+        ["-f", "f32le", "-ar", &rate, "-ch_layout", "stereo", "-i", "pipe:0"].map(String::from).into()
+    } else {
+        vec!["-f".into(), "pulse".into(), "-i".into(), format!("{sink}.monitor")]
+    }
+}
+
 /// If the panel dies without cleaning up, the child must not keep running. The
 /// signal is tied to the spawning thread, which must outlive the child.
-pub fn die_with_parent(command: &mut Command) {
+#[cfg(unix)]
+fn die_with_parent(command: &mut Command) {
     unsafe {
         command.pre_exec(|| {
             libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
@@ -19,14 +48,20 @@ pub fn die_with_parent(command: &mut Command) {
 /// ffmpeg's pulse input must fail rather than fall back when our sink is missing or
 /// goes away: pipewire-pulse would capture the default sink's monitor instead, so
 /// whatever the desktop plays would go on air.
-pub fn no_fallback(command: &mut Command) {
+#[cfg(unix)]
+fn no_fallback(command: &mut Command) {
     command.env("PULSE_PROP", "node.dont-fallback=true");
 }
 
-/// SIGTERM, then SIGKILL after `grace`. The child must not have been reaped yet,
-/// so that its pid cannot belong to another process.
+/// SIGTERM (on Windows the end of its input), then SIGKILL after `grace`. The child
+/// must not have been reaped yet, so that its pid cannot belong to another process.
 pub fn terminate(child: &mut Child, grace: Duration) {
-    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM)
+    };
+    #[cfg(windows)]
+    crate::pw::end_input(child.id());
     let deadline = Instant::now() + grace;
     while matches!(child.try_wait(), Ok(None)) {
         if Instant::now() >= deadline {
@@ -108,13 +143,9 @@ pub fn stream_command(config: &Config, sink: &str) -> Vec<String> {
         "pipe:1".into(),
         "-stats_period".into(),
         "0.2".into(),
-        "-f".into(),
-        "pulse".into(),
-        "-i".into(),
-        format!("{sink}.monitor"),
-        "-ac".into(),
-        "2".into(),
     ];
+    cmd.extend(input_args(sink));
+    cmd.extend(["-ac".into(), "2".into()]);
     cmd.extend(codec.iter().map(|s| s.to_string()));
     cmd.extend(["-b:a".into(), format!("{bitrate}k")]);
     cmd.extend([
@@ -259,11 +290,14 @@ pub fn classify_diagnostic(detail: &str, sink: &str) -> (&'static str, bool) {
         // Icecast: no more sources or a format it refuses; a proxy in front of the
         // server (a CDN refuses SOURCE and PUT). A wrong password is a 401.
         ("refused by the server (403)", false)
-    } else if d.contains("broken pipe") || d.contains("connection reset by peer") {
+    } else if d.contains("broken pipe") || d.contains("connection reset by peer") || has_code(&d, "10053") || has_code(&d, "10054") {
         // ffmpeg sends audio without reading the server's answer, so a refused password
         // or mount shows only as the server hanging up: Icecast closes (broken pipe),
-        // other servers reset. Once a run was on air for `STABLE_RUN` this is retried.
+        // other servers reset. ffmpeg for Windows prints both as bare numbers. Once a run
+        // was on air for `STABLE_RUN` this is retried.
         ("server closed the connection; check password and mount", false)
+    } else if d.contains("no stream output") {
+        ("no stream output; choose one under Settings", false)
     } else if d.contains("unknown encoder")
         || d.contains("error selecting an encoder")
         || d.contains("libmp3lame")
@@ -295,7 +329,7 @@ pub fn classify_diagnostic(detail: &str, sink: &str) -> (&'static str, bool) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::path::Path;
@@ -671,6 +705,9 @@ mod tests {
             ("timeout", network),
             ("Network is unreachable", network),
             ("connection reset", network),
+            ("Error closing file: Error number -10053 occurred", closed),
+            ("Error closing file: Error number -10054 occurred", closed),
+            ("ffmpeg error: could not start: no stream output", ("no stream output; choose one under Settings", false)),
         ] {
             assert_eq!(classify_diagnostic(text, "radio-dev"), expected, "{text}");
         }
