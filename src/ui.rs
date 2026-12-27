@@ -44,10 +44,13 @@ const HISTORY: usize = 300;
 /// "Poor connection" and "connection lost" shares of the target bitrate.
 const POOR: f64 = 0.92;
 const DROP: f64 = 0.78;
-/// How often deadlines and the silence warning are checked.
 /// The main window opens at this size; its height is the least without a scrollbar.
 const MAIN_SIZE: Size = Size::new(460.0, 560.0);
+/// How often deadlines and the silence warning are checked.
 const TICK: Duration = Duration::from_millis(500);
+/// Time between frames of the spectrum. Not `window::frames`: on X11 and Windows the
+/// software renderer does not wait for the screen, so that would redraw without pause.
+const FRAME: Duration = Duration::from_micros(16_667);
 /// Longest wait at quit for ffmpeg and the sink to end. Past
 /// it the process exits anyway; the server then removes the sink and ffmpeg gets
 /// SIGTERM.
@@ -1111,9 +1114,11 @@ impl App {
                 _ => None,
             }),
         ];
+        #[cfg(unix)]
+        subscriptions.push(Subscription::run(theme_events));
         // Animate only what is visible and moving: no frames while hidden or at rest.
         if self.main.is_some() && !self.spectrum.is_idle(self.clock.elapsed().as_secs_f64()) {
-            subscriptions.push(window::frames().map(|_| Message::Frame));
+            subscriptions.push(iced::time::every(FRAME).map(|_| Message::Frame));
         }
         Subscription::batch(subscriptions)
     }
@@ -1227,6 +1232,46 @@ fn level<'a>(label: &'a str, percent: Option<u32>, unknown: &'a str, on_change: 
     };
     let value = percent.map_or(unknown.to_string(), |percent| format!("{percent}%"));
     row![text(label).width(LABEL), control, text(value).width(40).align_x(iced::Right)].spacing(8).height(22).align_y(Center).into()
+}
+
+/// The desktop's light or dark preference, now and at each change. iced can tell only
+/// on Windows, unless it brings a second D-Bus library.
+#[cfg(unix)]
+fn theme_events() -> impl Stream<Item = Message> {
+    iced::stream::channel(4, async |mut output| {
+        if let Err(error) = follow_color_scheme(&mut output).await {
+            eprintln!("radio-panel: no color scheme from the desktop: {error}");
+        }
+    })
+}
+
+#[cfg(unix)]
+async fn follow_color_scheme(output: &mut mpsc::Sender<Message>) -> zbus::Result<()> {
+    use std::collections::HashMap;
+    use zbus::OwnedVariant;
+    const NAMESPACE: &str = "org.freedesktop.appearance";
+    const KEY: &str = "color-scheme";
+    let message = |value: &OwnedVariant| {
+        Message::SystemTheme(match u32::try_from(&**value) {
+            Ok(1) => iced::theme::Mode::Dark,
+            Ok(2) => iced::theme::Mode::Light,
+            _ => iced::theme::Mode::None,
+        })
+    };
+    let connection = zbus::Connection::session().await?;
+    let portal = zbus::Proxy::new(&connection, "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.Settings").await?;
+    // Before the first read: no change is missed in between.
+    let mut changes = portal.receive_signal_with_args("SettingChanged", &[(0, NAMESPACE), (1, KEY)]).await?;
+    let settings: HashMap<String, HashMap<String, OwnedVariant>> = portal.call("ReadAll", &(vec![NAMESPACE],)).await?;
+    if let Some(value) = settings.get(NAMESPACE).and_then(|settings| settings.get(KEY)) {
+        let _ = output.send(message(value)).await;
+    }
+    while let Some(change) = changes.next().await {
+        if let Ok((_, _, value)) = change.body().deserialize::<(String, String, OwnedVariant)>() {
+            let _ = output.send(message(&value)).await;
+        }
+    }
+    Ok(())
 }
 
 fn backend_events() -> impl Stream<Item = Message> {

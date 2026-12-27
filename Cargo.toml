@@ -8,7 +8,8 @@ repository = "https://github.com/daniiooo/radio-panel"
 
 [dependencies]
 base64 = "0.23"
-iced = { version = "0.14", features = ["tokio", "canvas"] }
+# Drawn by the CPU (tiny-skia): the GPU renderer takes 140 MB more memory for this window.
+iced = { version = "0.14", default-features = false, features = ["tokio", "canvas", "tiny-skia", "crisp", "x11", "wayland"] }
 notify = "8"
 rfd = "0.18"
 rust-ini = "0.21"
