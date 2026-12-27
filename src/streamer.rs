@@ -13,7 +13,7 @@ use crate::ffmpeg;
 #[derive(Default)]
 pub struct Progress {
     linebuf: String,
-    /// Log lines as ffmpeg wrote them, last 2000 chars. They can hold credentials:
+    /// Log lines as ffmpeg wrote them, the last ones that fit in 2000 chars. They can hold credentials:
     /// classified as they are, scrubbed before they are shown.
     pub last_output: String,
     bytes: Option<u64>,
@@ -68,9 +68,11 @@ impl Progress {
                 self.last_output.push('\n');
                 let count = self.last_output.chars().count();
                 if count > 2000 {
-                    let keep = count - 2000;
-                    let byte_idx = self.last_output.char_indices().nth(keep).unwrap().0;
-                    self.last_output = self.last_output.split_off(byte_idx);
+                    let excess = count - 2000;
+                    let last_cut = self.last_output.char_indices().nth(excess - 1).unwrap().0;
+                    // Whole lines: half a URL would no longer be recognized and scrubbed.
+                    let end = self.last_output[last_cut..].find('\n').map_or(0, |at| last_cut + at + 1);
+                    self.last_output.drain(..end);
                 }
             }
         }
@@ -876,6 +878,12 @@ pub(crate) mod tests {
         assert_eq!(p.last_output.chars().count(), 2000);
         assert!(p.last_output.ends_with("ą\n"));
         assert!(!p.last_output.contains("pw"));
+        // Cut between lines: the rest of a URL that lost its start would show the end of
+        // its password, which is no longer recognized.
+        let mut p = Progress::default();
+        p.feed(&format!("Error opening output icecast://source:{}@127.0.0.1\n", "long-secret"), 0.0);
+        p.feed(&format!("{}\n", "x".repeat(1980)), 0.0);
+        assert_eq!(p.last_output, format!("{}\n", "x".repeat(1980)));
     }
 
     /// A password that is also part of a word: the failure is still classified by
